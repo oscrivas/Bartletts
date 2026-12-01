@@ -482,7 +482,7 @@ const SUP_NAMES = Object.keys(DEFAULT_SUPPLIERS);
 const LS_PREFIX = 'bartletts-v2-';
 
 // The keys we persist + sync. Each is independent — no cross-key coupling.
-const APP_VERSION = 'v3.3 — build 2026-12-01a';
+const APP_VERSION = 'v3.3 — build 2026-12-01b';
 const SYNC_KEYS = {
   catalog:   'catalog',    // per-supplier item list (par edits, custom items)
   deletedIds:'deletedIds', // tombstones: default items the user removed (per supplier)
@@ -700,11 +700,32 @@ function persistTrimark(){
    previous stamp. The old whole-blob at the field's old path is read once for migration
    and is never written or deleted afterwards. Replaces, for these fields, the whole-object
    overwrite + 24-hour "recent edit" patch. Trimark keeps its own (proven) code above. */
-const FM_FIELDS = { orderQty: 'orderQtyItems' };
+const FM_FIELDS = { orderQty: 'orderQtyItems', history: 'historyItems' };
+// History stays a newest-first list in memory, but is stored one entry per saved record, keyed by the
+// record's own id (rid). A device holding an old copy can then only add records, never erase them.
+const FM_LIST = { history: true };
+function histRid(r, taken){
+  const base = 'h' + (+r.ts || Date.parse(r.date) || 0) + '-' + String(r.supplier||'x').replace(/[^A-Za-z0-9]/g,'');
+  let id = base, n = 2; while(id in taken) id = base + '-' + (n++);
+  return id;
+}
+function listToMap(list){
+  const m = {};
+  for(const r of (Array.isArray(list) ? list : Object.values(list||{}))){
+    if(!r || typeof r!=='object') continue;
+    if(!r.rid || r.rid in m) r.rid = histRid(r, m);
+    m[r.rid] = r;
+  }
+  return m;
+}
+function fmGet(key){ return FM_LIST[key] ? listToMap(state[key]) : state[key]; }          // {id: value}
+function fmSet(key, m){ state[key] = FM_LIST[key] ? Object.values(m).sort((a,b)=>(+b.ts||0)-(+a.ts||0)) : m; }
+const _fmSynced = {};  // field -> true once Firebase's copy has been received this session
 const _fm = {};       // field -> {meta:{id:{ts,dev}}, base:{id:json|null}, migrating:bool}
 function fmInit(key){
   const f = _fm[key] = {meta: lsGet(key+'Meta') || {}, base: {}, migrating: false};
-  for(const id of Object.keys(state[key])) f.base[id] = JSON.stringify(state[key][id]);
+  const m = fmGet(key);
+  for(const id of Object.keys(m)) f.base[id] = JSON.stringify(m[id]);
 }
 function fmSaveLocal(key){ lsSet(SYNC_KEYS[key], state[key]); lsSet(key+'Meta', _fm[key].meta); }
 function fmPush(key, changed){
@@ -718,9 +739,9 @@ function fmPush(key, changed){
 }
 function fmEnvelope(v, ts, dev){ return v==null ? {ts, dev} : {v, ts, dev}; }
 function persistFlat(key){
-  const f = _fm[key], ts = nowTs(), dev = getDeviceId(), changed = {};
-  for(const id of new Set([...Object.keys(state[key]), ...Object.keys(f.meta)])){
-    const v = state[key][id];
+  const f = _fm[key], ts = nowTs(), dev = getDeviceId(), changed = {}, m = fmGet(key);
+  for(const id of new Set([...Object.keys(m), ...Object.keys(f.meta)])){
+    const v = m[id];
     const json = v==null ? null : JSON.stringify(v);
     if(json === (f.base[id] ?? null)) continue;               // untouched since last save
     const t = Math.max(ts, (+(f.meta[id] && f.meta[id].ts) || 0) + 1);
@@ -735,19 +756,19 @@ function persistFlat(key){
   }
 }
 function fmReconcile(key, remote){
-  const f = _fm[key], toPush = {}; let applied = false;
+  const f = _fm[key], toPush = {}, m = fmGet(key); let applied = false;
   for(const id of new Set([...Object.keys(remote), ...Object.keys(f.meta)])){
     const r = remote[id], l = f.meta[id];
     if(r && triNewer(r, l)){
-      if(r.v != null) state[key][id] = r.v; else delete state[key][id];
+      if(r.v != null) m[id] = r.v; else delete m[id];
       f.meta[id] = {ts:+r.ts||0, dev:r.dev||''};
       f.base[id] = r.v != null ? JSON.stringify(r.v) : null;
       applied = true;
     } else if(l && triNewer(l, r)){
-      toPush[id] = fmEnvelope(state[key][id], l.ts, l.dev);
+      toPush[id] = fmEnvelope(m[id], l.ts, l.dev);
     }
   }
-  if(applied){ fmSaveLocal(key); render(); }
+  if(applied){ fmSet(key, m); fmSaveLocal(key); render(); }
   if(Object.keys(toPush).length) fmPush(key, toPush);
 }
 // First contact for a device that already holds old-format data when per-item data exists:
@@ -755,9 +776,9 @@ function fmReconcile(key, remote){
 function fmFirstSync(key, remote){
   const f = _fm[key];
   const recent = (Date.now() - (lsGet(SYNC_KEYS[key]+'__editTs')||0)) < TRI_DAY;
-  const ts = nowTs(), dev = getDeviceId();
-  for(const id of Object.keys(state[key])){
-    const r = remote[id], v = state[key][id];
+  const ts = nowTs(), dev = getDeviceId(), m = fmGet(key);
+  for(const id of Object.keys(m)){
+    const r = remote[id], v = m[id];
     const mine = recent || id in f.meta;
     const same = r && r.v!=null && JSON.stringify(r.v)===JSON.stringify(v);
     if(!r || (mine && r.v!=null && !same)) f.meta[id] = {ts:Math.max(ts, (+(r&&r.ts)||0)+1), dev};
@@ -771,16 +792,19 @@ function fmMigrate(key){
   if(f.migrating || lsGet(key+'Migrated')) return;
   f.migrating = true;
   const fail = e=>{ f.migrating=false; console.warn(key+' migration failed', e); setSync('error','Storage upgrade failed ('+key+'): '+(e.message||e)); };
-  fbDb.ref(key).once('value').then(snap=>{
-    const old = snap.val() || {};
+  fbDb.ref('meta/'+key+'Migration').once('value').then(ms=>{
+  if(ms.val()){ f.migrating = false; lsSet(key+'Migrated', true); return; }   // moved long ago: never reseed from the old copy
+  return fbDb.ref(key).once('value').then(snap=>{
+    const old = FM_LIST[key] ? listToMap(snap.val()) : (snap.val() || {});
+    const mine = fmGet(key);
     const recent = (Date.now() - (lsGet(SYNC_KEYS[key]+'__editTs')||0)) < TRI_DAY;
     let seed = {}, ts = 0, dev = '';
     return fbDb.ref(path).transaction(cur=>{
       if(cur) return;                                          // already migrated elsewhere — abort
       seed = {}; ts = nowTs(); dev = getDeviceId();
       const items = {};
-      for(const id of new Set([...Object.keys(old), ...Object.keys(state[key])])){
-        const local = state[key][id];
+      for(const id of new Set([...Object.keys(old), ...Object.keys(mine)])){
+        const local = mine[id];
         const v = (local!=null && (old[id]==null || id in f.meta || recent)) ? local : old[id];
         if(v==null) continue;
         seed[id] = v; items[id] = fmEnvelope(v, ts, dev);
@@ -789,12 +813,13 @@ function fmMigrate(key){
     }, undefined, false).then(res=>{
       f.migrating = false;
       if(!res.committed) return;                               // nothing to move, or someone else did it
-      state[key] = seed; f.meta = {}; f.base = {};
+      fmSet(key, seed); f.meta = {}; f.base = {};
       for(const id of Object.keys(seed)){ f.meta[id] = {ts, dev}; f.base[id] = JSON.stringify(seed[id]); }
       fmSaveLocal(key); lsSet(key+'Migrated', true);
       fbDb.ref('meta/'+key+'Migration').set({at:ts, by:dev, items:Object.keys(seed).length}).catch(()=>{});
       render();
     });
+  });
   }).catch(fail);
 }
 function bindFlat(key){
@@ -802,11 +827,31 @@ function bindFlat(key){
     _lastSyncEvidence = Date.now();
     const remote = snap.val();
     if(remote){
+      _fmSynced[key] = true; setTimeout(maybeSnapshot, 30000);
       if(!lsGet(key+'Migrated')){ fmFirstSync(key, remote); lsSet(key+'Migrated', true); }
       fmReconcile(key, remote);
     } else if(lsGet(key+'Migrated')) fmReconcile(key, {});    // node was emptied: re-send what we hold
     else fmMigrate(key);
   }, err=>{ console.warn('listener error', FM_FIELDS[key], err); setSync('error', `Read denied on "${FM_FIELDS[key]}": ${err.message||err}`); });
+}
+
+/* ── Daily safety copy ──
+   Once a day the first device that has received both History and the Trimark counts from Firebase
+   copies them (plus the catalog) to snapshots/YYYY-MM-DD. Written once per day, never read by the app,
+   kept 30 days. A restore is done by hand from the Firebase console. */
+const SNAP_KEEP_DAYS = 30;
+let _snapDone = false;
+function snapDay(t){ const d = new Date(t); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+function maybeSnapshot(){
+  if(_snapDone || !fbDb || !_fmSynced.history || !_fmSynced.trimark || !state.history.length) return;
+  _snapDone = true;
+  const path = 'snapshots/'+snapDay(nowTs());
+  fbDb.ref(path+'/at').once('value').then(s=>{
+    if(s.val()) return;                                      // today's copy already exists
+    const copy = JSON.parse(JSON.stringify({at:nowTs(), by:getDeviceId(), build:APP_VERSION,
+      history:state.history, trimark:state.trimark, catalog:state.catalog}));
+    return fbDb.ref(path).set(copy).then(()=>fbDb.ref('snapshots/'+snapDay(nowTs()-SNAP_KEEP_DAYS*86400000)).set(null));
+  }).catch(e=>{ _snapDone = false; console.warn('snapshot failed', e); setSync('error','Daily safety copy refused: '+(e.message||e)); });
 }
 
 /* ── Pre-apply sanity check (Layer 3 part 2) ──
@@ -845,6 +890,14 @@ function triCheck(id, r, l, logE){
 }
 // Merge Firebase's per-item entries into this device, newest stamp wins.
 function triReconcile(remote){
+  // Numbered keys were left in trimarkItems by an import into the wrong place (2026-12-01); no item has
+  // a numbered id, so they are dropped here and removed from Firebase.
+  const junk = Object.keys(remote).filter(id=>/^\d+$/.test(id));
+  for(const id of Object.keys(_triMeta)) if(/^\d+$/.test(id)){ delete _triMeta[id]; delete state.trimark[id]; }
+  if(junk.length){
+    remote = {...remote}; junk.forEach(id=>delete remote[id]);
+    if(fbDb) fbDb.ref(TRI_PATH).update(Object.fromEntries(junk.map(id=>[id, null]))).catch(()=>{});
+  }
   const toPush = {}; let applied = false, heldChanged = false;
   const myLog = triLatestLog();
   for(const id of new Set([...Object.keys(remote), ...Object.keys(_triMeta), ...Object.keys(_triHeld)])){
@@ -973,7 +1026,9 @@ function triMigrate(){
   if(_triMigrating || lsGet('trimarkMigrated')) return;
   _triMigrating = true;
   const fail = e=>{ _triMigrating=false; console.warn('trimark migration failed', e); setSync('error','Inventory storage upgrade failed: '+(e.message||e)); };
-  fbDb.ref('trimark').once('value').then(snap=>{
+  fbDb.ref('meta/trimarkMigration').once('value').then(ms=>{
+  if(ms.val()){ _triMigrating = false; lsSet('trimarkMigrated', true); return; }   // moved long ago: never reseed from the old copy
+  return fbDb.ref('trimark').once('value').then(snap=>{
     const old = snap.val() || {};
     const recent = (Date.now() - (lsGet('trimark__editTs')||0)) < TRI_DAY;
     let seed = {}, ts = 0, dev = '';
@@ -996,6 +1051,7 @@ function triMigrate(){
       fbDb.ref('meta/trimarkMigration').set({at:ts, by:dev, items:Object.keys(seed).length}).catch(()=>{});
       render(); toast('Inventory storage upgraded','ok');
     });
+  });
   }).catch(fail);
 }
 function bindTrimarkItems(){
@@ -1004,6 +1060,7 @@ function bindTrimarkItems(){
     _lastSyncEvidence = Date.now();
     const remote = snap.val();
     if(remote){
+      _fmSynced.trimark = true; setTimeout(maybeSnapshot, 30000);
       if(!lsGet('trimarkMigrated')){ triFirstSync(remote); lsSet('trimarkMigrated', true); }
       triReconcile(remote);
     } else if(lsGet('trimarkMigrated')) triReconcile({});  // node was emptied: re-send what we hold
@@ -1151,8 +1208,8 @@ function loadLocal(){
   const oh  = lsGet(SYNC_KEYS.onHand);    if(oh)  state.onHand   = oh;
   const tm  = lsGet(SYNC_KEYS.trimark);   if(tm)  state.trimark  = tm;
   triInitBase();
-  for(const k of Object.keys(FM_FIELDS)) fmInit(k);
   const h   = lsGet(SYNC_KEYS.history);   if(Array.isArray(h)) state.history = h;
+  for(const k of Object.keys(FM_FIELDS)) fmInit(k);
   const cog = lsGet(SYNC_KEYS.cog);       if(cog) state.cog = {sales:{},manual:{},...cog};
   const lrn = lsGet(SYNC_KEYS.learning);  if(lrn) state.learning = lrn;
   const sk  = lsGet(SYNC_KEYS.skipped);   if(sk)  state.skipped  = sk;
@@ -1160,13 +1217,6 @@ function loadLocal(){
   const ex  = lsGet(SYNC_KEYS.expenses);   if(ex)  state.expenses = ex;
   const cl  = lsGet('countLog');           if(Array.isArray(cl)) state.countLog = cl;
 }
-
-/* ═══════════════════════════════════════════════════════════════════
-   MIGRATION  (read old v1 data → new v2 shape, non-destructive)
-   Old app split TRIMARK into trimarkBegin/trimarkAdd/trimarkTally and
-   stored history with a `suppliers` object. We map those into v2 shapes.
-   Runs only if v2 has no data yet, so it never clobbers newer edits.
-   ═══════════════════════════════════════════════════════════════════ */
 
 /* ═══════════════════════════════════════════════════════════════════
    3. PURE MATH  (no DOM, no state — fully testable)
@@ -3798,6 +3848,7 @@ function helpView(){
          '<b>"Double check this item" appeared:</b> read both numbers, pick the right one. Nothing is lost either way. See "Double check" above.',
          '<b>"Inventory storage upgraded" appeared:</b> one-time message after an update. Nothing to do; update every device so they all match.',
          '<b>Firewood/uniform asks for info:</b> that\'s the one-time setup.',
+         '<b>Numbers look wrong after a phone was reset, reinstalled or replaced:</b> don\'t fix them by hand. Tell the owner: every save is stored separately and a full safety copy is made every day, so it can be put back.',
          '<b>History shows raw dates:</b> tap "Fix History dates" below. If History looks wrong in any other way, do not tap anything; tell the owner.']) +
      `<button class="btn ghost" style="margin-top:10px" onclick="repairHistoryDates()">Fix History dates</button>
       <div class="sched">Only use this if History shows dates like "2026-02-25T17:08...". It only reformats the dates; it never imports or replaces any data.</div>`)}
@@ -4641,8 +4692,7 @@ function startListeners(){
   bind('skipped',  v=>{ state.skipped=v; });
   bind('priceHistory', v=>{ state.priceHistory=v; });
   bind('expenses', v=>{ state.expenses = Array.isArray(v) ? v : []; });
-  bind('history',  v=>{ if(Array.isArray(v)) state.history=v;
-                        else if(v&&typeof v==='object') state.history=Object.values(v); });
+  bindFlat('history');
   setTimeout(()=>{    // opened with no connection at all: the socket never reports again, so look once after the grace period
     if(!_fbConnected && Date.now()-Math.max(_lastSyncEvidence, _syncBootTs) > 15000)
       setSync('offline','Realtime connection dropped or never established.');
