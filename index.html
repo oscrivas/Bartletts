@@ -482,7 +482,7 @@ const SUP_NAMES = Object.keys(DEFAULT_SUPPLIERS);
 const LS_PREFIX = 'bartletts-v2-';
 
 // The keys we persist + sync. Each is independent — no cross-key coupling.
-const APP_VERSION = 'v3.3 — build 2026-11-19c';
+const APP_VERSION = 'v3.3 — build 2026-12-01a';
 const SYNC_KEYS = {
   catalog:   'catalog',    // per-supplier item list (par edits, custom items)
   deletedIds:'deletedIds', // tombstones: default items the user removed (per supplier)
@@ -1167,70 +1167,6 @@ function loadLocal(){
    stored history with a `suppliers` object. We map those into v2 shapes.
    Runs only if v2 has no data yet, so it never clobbers newer edits.
    ═══════════════════════════════════════════════════════════════════ */
-
-function migrateFromV1(old){
-  if(!old || typeof old!=='object') return false;
-  let did = false;
-
-  if(old.catalog){ mergeCatalog(old.catalog); did=true; }
-
-  if(Array.isArray(old.history) && !state.history.length){
-    const flat=[];
-    for(const rec of old.history){
-      // Reformat whatever date shape the old record has into a readable string.
-      // Old app stored raw ISO strings (new Date().toISOString()); render those
-      // the same way we render every other date so History reads consistently.
-      const tsVal = rec.ts || Date.parse(rec.date);
-      const niceDate = !isNaN(tsVal)
-        ? new Date(tsVal).toLocaleString('en-US',{month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'})
-        : (rec.date || 'Unknown date');
-
-      if(rec.items && rec.supplier){
-        flat.push({...rec, date:niceDate, ts: rec.ts || tsVal || Date.now()});
-        continue;
-      }
-      const supps = rec.suppliers||{};
-      for(const sn of Object.keys(supps)){
-        const items=(supps[sn]||[]).map(i=>({id:i.id,name:i.name,itemNum:i.itemNum||'',
-          orderQty:+i.orderQty||0, unitCost:i.unitCost, count:i.count, used:i.used,
-          onHand: i.onHand!=null && i.onHand!=='' ? +i.onHand : null}));
-        flat.push({date:niceDate, ts: tsVal || Date.now(),
-          supplier:sn, type:rec.type|| (sn==='TRIMARK'?'inventory':'order'), items});
-      }
-    }
-    if(flat.length){ state.history=flat; did=true; }
-  }
-
-  if((old.trimarkBegin||old.trimarkAdd||old.trimarkTally) && !Object.keys(state.trimark).length){
-    const b=old.trimarkBegin||{}, a=old.trimarkAdd||{}, tally=old.trimarkTally||{};
-    const ids=new Set([...Object.keys(b),...Object.keys(a),...Object.keys(tally)]);
-    for(const id of ids){
-      const entry={};
-      if(b[id]!=null) entry.begin=b[id];
-      if(a[id]!=null) entry.add=a[id];
-      const tv=tally[id];
-      if(tv && typeof tv==='object'){
-        entry.locs={dock:+tv.dock||0, closet:+tv.closet||0, restaurant:+tv.restaurant||0};
-        entry.areas={};
-        if(+tv.dock)       entry.areas.dock=[+tv.dock];
-        if(+tv.closet)     entry.areas.closet=[+tv.closet];
-        if(+tv.restaurant) entry.areas.restaurant=[+tv.restaurant];
-        entry.count = (entry.locs.dock+entry.locs.closet+entry.locs.restaurant)||'';
-      }
-      state.trimark[id]=entry;
-    }
-    did=true;
-  }
-
-  if((old.cogSales||old.cogManual) && !Object.keys(state.cog.sales).length && !Object.keys(state.cog.manual).length){
-    state.cog = { sales: old.cogSales||{}, manual: old.cogManual||{} };
-    did=true;
-  }
-
-  if(old.learning && !Object.keys(state.learning).length){ state.learning=old.learning; did=true; }
-
-  return did;
-}
 
 /* ═══════════════════════════════════════════════════════════════════
    3. PURE MATH  (no DOM, no state — fully testable)
@@ -3862,10 +3798,9 @@ function helpView(){
          '<b>"Double check this item" appeared:</b> read both numbers, pick the right one. Nothing is lost either way. See "Double check" above.',
          '<b>"Inventory storage upgraded" appeared:</b> one-time message after an update. Nothing to do; update every device so they all match.',
          '<b>Firewood/uniform asks for info:</b> that\'s the one-time setup.',
-         '<b>History shows raw dates or looks wrong:</b> tap "Repair History" below.']) +
-     `<button class="btn ghost" style="margin-top:10px;color:var(--crit)" onclick="repairFromBackup()">⚠ Repair History from backup</button>
-      <div class="sched">Only use this if History looks broken (e.g. dates like "2026-02-25T17:08...").
-      It re-imports from the safety backup made during your last sync — it won't lose anything that isn't already broken.</div>`)}
+         '<b>History shows raw dates:</b> tap "Fix History dates" below. If History looks wrong in any other way, do not tap anything; tell the owner.']) +
+     `<button class="btn ghost" style="margin-top:10px" onclick="repairHistoryDates()">Fix History dates</button>
+      <div class="sched">Only use this if History shows dates like "2026-02-25T17:08...". It only reformats the dates; it never imports or replaces any data.</div>`)}
 
   <div class="sched" style="text-align:center;margin-top:16px">Bartlett's Order & Inventory · ${APP_VERSION}</div>`;
 }
@@ -4652,7 +4587,6 @@ function disableAccountAuth(){
 function startListeners(){
   // Don't claim 'synced' yet — wait for the real .info/connected signal below.
   setSync('syncing', 'Authenticated, waiting for connection…');
-  maybeMigrate();
   // Paths holding whatever Oscar just counted/entered: if a write from right
   // before the app closed or reloaded hadn't reached Firebase yet, the very
   // FIRST snapshot each listener gets on a fresh page load can still be the
@@ -4723,72 +4657,26 @@ function startListeners(){
   });
 }
 
-// Read old v1 paths ONCE and migrate into v2 shapes — only if v2 is empty.
-function maybeMigrate(){
-  const alreadyMigrated = lsGet('migrated-v1-to-v2');
-  if(alreadyMigrated) return;
-  if(state.history.length || Object.keys(state.trimark).length){
-    lsSet('migrated-v1-to-v2', true); return;   // v2 already has data; don't overwrite
-  }
-  const oldPaths=['catalog','history','trimarkBegin','trimarkAdd','trimarkTally','cogSales','cogManual','learning'];
-  Promise.all(oldPaths.map(p=>fbDb.ref(p).once('value').then(s=>[p,s.val()]).catch(()=>[p,null])))
-    .then(entries=>{
-      const old={}; for(const [p,v] of entries) if(v!=null) old[p]=v;
-      if(!Object.keys(old).length){ lsSet('migrated-v1-to-v2', true); return; }
-      // SAFETY: back up the exact raw old-shape data to its own path BEFORE
-      // converting, since 'catalog'/'history'/'learning' are shared path names
-      // between old and new schemas — without this backup, the pre-migration
-      // data would be gone the moment we write the converted version back.
-      fbDb.ref('backup-pre-v2-migration').set({...old, backedUpAt:Date.now()});
-      const did = migrateFromV1(old);
-      if(did){
-        ['catalog','history','trimark','cog','learning'].forEach(k=>persist(k));
-        toast('Imported your existing data (backup saved)','ok');
+// Re-formats History dates that were saved as raw ISO text. Only reformats; never imports or replaces data.
+// (The old "import version 1 data" step and "repair from backup" are removed: on a device with empty storage
+// they wrote months-old Begin counts over the live data — 2026-12-01 incident.)
+function repairHistoryDates(){
+  confirmModal('This fixes broken dates in your History. It only reformats dates; it never imports or replaces any data.', ()=>{
+    let fixed = 0;
+    state.history = state.history.map(rec=>{
+      if(/^\d{4}-\d{2}-\d{2}T/.test(rec.date)){
+        const t = rec.ts || Date.parse(rec.date);
+        fixed++;
+        return {...rec, date: !isNaN(t)
+          ? new Date(t).toLocaleString('en-US',{month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'})
+          : rec.date};
       }
-      lsSet('migrated-v1-to-v2', true);
-      render();
+      return rec;
     });
-}
-
-// Manual repair: re-run migration from the pre-migration backup we saved.
-// Use this if the FIRST migration produced bad data (e.g. unformatted raw-ISO
-// dates from an earlier version of this app) — it restores the untouched
-// backup and re-converts it with the current (fixed) migration logic.
-function repairFromBackup(){
-  if(!fbDb){ toast('Not connected — try again once synced','warn'); return; }
-  confirmModal('This checks for broken dates in your History and fixes them.\n\nIf a backup from your last sync exists, it re-imports from that. Otherwise it repairs the records currently loaded.', ()=>{
-    fbDb.ref('backup-pre-v2-migration').once('value').then(snap=>{
-      const old = snap.val();
-      if(old){
-        state.history = []; state.trimark = {}; state.cog = {sales:{},manual:{}}; state.learning = {};
-        const did = migrateFromV1(old);
-        if(did){
-          ['catalog','history','trimark','cog','learning'].forEach(k=>persist(k));
-          toast('Repaired from backup','ok');
-        } else {
-          toast('Backup was empty — nothing to restore','warn');
-        }
-        render();
-        return;
-      }
-      // No backup exists (e.g. it predates this repair tool) — fix in place:
-      // reformat any raw-ISO-string dates on the records already loaded.
-      let fixed = 0;
-      state.history = state.history.map(rec=>{
-        if(/^\d{4}-\d{2}-\d{2}T/.test(rec.date)){
-          const t = rec.ts || Date.parse(rec.date);
-          fixed++;
-          return {...rec, date: !isNaN(t)
-            ? new Date(t).toLocaleString('en-US',{month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'})
-            : rec.date};
-        }
-        return rec;
-      });
-      if(fixed){ persist('history'); toast(`Fixed ${fixed} record date${fixed!==1?'s':''}`,'ok'); }
-      else toast('No broken dates found — nothing to fix','ok');
-      render();
-    }).catch(e=>{ toast('Could not reach backup: '+(e.message||e),'warn'); });
-  }, 'Repair now');
+    if(fixed){ persist('history'); toast(`Fixed ${fixed} record date${fixed!==1?'s':''}`,'ok'); }
+    else toast('No broken dates found — nothing to fix','ok');
+    render();
+  }, 'Fix dates');
 }
 
 /* ═══════════════════════════════════════════════════════════════════
